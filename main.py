@@ -1,30 +1,30 @@
 #!/usr/bin/env python3
-"""Deliver entry.png to the make.fun output directory.
+"""Publish the bundled picture as this entry's deliverable.
 
-The picture itself sits beside this file as entry.png. Running the program
-copies it, byte for byte, into $MAKEFUN_OUTPUT_DIR (default /output) under
-the same name, and then proves the copy is good before reporting success:
+The artwork for the entry is stored next to this script as ``entry.png``.
+Executing the script places an exact copy of that file in the output
+directory -- the directory named by the MAKEFUN_OUTPUT_DIR environment
+variable, or /output when the variable is unset -- and only reports
+success once the copy on disk has been proven identical to the original.
 
-  1. the source must start with the eight-byte PNG signature;
-  2. the copy is staged in a temporary file in the output directory and
-     moved into place with os.replace, so a half-written file is never
-     visible at the final path;
-  3. the delivered file is made world-readable (mode 0644) after the
-     replace, because the grader runs as a different user and the
-     temporary file's default mode (0600) would leave it unreadable;
-  4. the delivered file is read back and its sha256 digest and size are
-     compared with the source; any mismatch exits non-zero.
+The safeguards, in the order they run:
 
-If the copy is interrupted before the staging file is moved into place,
-the leftover entry.png.part is removed again, so the output directory
-never keeps a partial staging file.
+* the source must exist and carry the eight-byte PNG signature;
+* the source must fit the competition's one-mebibyte ceiling, and its
+  IHDR header must not declare a side longer than 1024 pixels;
+* the copy is first written to a scratch name inside the output
+  directory and then renamed over the final name, so observers never
+  see a truncated file at the destination;
+* the renamed file is chmodded to 0644, because the scratch file is
+  created with owner-only permissions while the grader reads the
+  result under a different account;
+* the published bytes are hashed and measured and must match the
+  source exactly, otherwise the script fails.
 
-Exit codes: 0 means entry.png was delivered and verified; 1 means the
-source was missing, did not start with the PNG signature, or the
-delivered copy failed the digest/size comparison.
-
-No network, no randomness, no clock: the same input always produces the
-same output.
+A failed run removes the scratch file again. The script talks to no
+network, reads no clock and uses no randomness, so repeated runs on
+the same input behave identically. Exit status 0 means the picture
+was delivered and verified; 1 means it was not.
 """
 
 import hashlib
@@ -32,65 +32,88 @@ import os
 import sys
 from pathlib import Path
 
-PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-CHUNK = 65536
+SIGNATURE = b"\x89PNG\r\n\x1a\n"
+CEILING = 1024 * 1024
+MAX_SIDE = 1024
+BLOCK = 32768
+SCRATCH_NAME = "entry.png.part"
 
 
-def digest_and_size(path):
-    """Return (sha256 hex digest, byte size) for the file at path."""
-    hasher = hashlib.sha256()
-    total = 0
-    with open(path, "rb") as handle:
-        while True:
-            block = handle.read(CHUNK)
-            if not block:
-                break
-            hasher.update(block)
-            total += len(block)
-    return hasher.hexdigest(), total
+def declared_size(data):
+    """Return the (width, height) the PNG's IHDR chunk declares."""
+    if len(data) < 24 or data[12:16] != b"IHDR":
+        return None
+    width = int.from_bytes(data[16:20], "big")
+    height = int.from_bytes(data[20:24], "big")
+    return width, height
+
+
+def load_picture(path):
+    """Return the bytes of the PNG at *path*, or None when unusable."""
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        print(f"cannot read {path}: {exc}", file=sys.stderr)
+        return None
+    if not data.startswith(SIGNATURE):
+        print(f"{path} lacks the PNG signature", file=sys.stderr)
+        return None
+    if len(data) > CEILING:
+        print(f"{path} is {len(data)} bytes, over the {CEILING} limit",
+              file=sys.stderr)
+        return None
+    size = declared_size(data)
+    if size is None:
+        print(f"{path} has no readable IHDR chunk", file=sys.stderr)
+        return None
+    if size[0] > MAX_SIDE or size[1] > MAX_SIDE:
+        print(f"{path} declares {size[0]}x{size[1]}, over {MAX_SIDE} a side",
+              file=sys.stderr)
+        return None
+    return data
+
+
+def fingerprint(data):
+    """Summarise *data* as a (sha256 hexdigest, length) pair."""
+    return hashlib.sha256(data).hexdigest(), len(data)
+
+
+def publish(data, directory):
+    """Write *data* to directory/entry.png atomically; return the path."""
+    directory.mkdir(parents=True, exist_ok=True)
+    scratch = directory / SCRATCH_NAME
+    final = directory / "entry.png"
+    try:
+        with open(scratch, "wb") as handle:
+            for offset in range(0, len(data), BLOCK):
+                handle.write(data[offset:offset + BLOCK])
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(scratch, final)
+        os.chmod(final, 0o644)
+    finally:
+        scratch.unlink(missing_ok=True)
+    return final
 
 
 def main():
-    source = Path(__file__).resolve().parent / "entry.png"
-    if not source.is_file():
-        print(f"error: {source} is missing", file=sys.stderr)
-        return 1
-
-    with open(source, "rb") as handle:
-        magic = handle.read(len(PNG_SIGNATURE))
-    if magic != PNG_SIGNATURE:
-        print("error: entry.png does not start with the PNG signature", file=sys.stderr)
+    here = Path(__file__).resolve().parent
+    picture = load_picture(here / "entry.png")
+    if picture is None:
         return 1
 
     out_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
-    out_dir.mkdir(parents=True, exist_ok=True)
-    target = out_dir / "entry.png"
-    staging = out_dir / "entry.png.part"
+    target = publish(picture, out_dir)
 
-    try:
-        with open(source, "rb") as src, open(staging, "wb") as dst:
-            while True:
-                block = src.read(CHUNK)
-                if not block:
-                    break
-                dst.write(block)
-            dst.flush()
-            os.fsync(dst.fileno())
-        os.replace(staging, target)
-        os.chmod(target, 0o644)
-    finally:
-        # After a successful os.replace the staging path no longer
-        # exists; if the copy failed part-way, remove the partial file.
-        staging.unlink(missing_ok=True)
-
-    want = digest_and_size(source)
-    got = digest_and_size(target)
-    if want != got:
-        print(f"error: delivered file differs (source {want}, delivered {got})",
+    expected = fingerprint(picture)
+    actual = fingerprint(target.read_bytes())
+    if actual != expected:
+        print(f"verification failed: wanted {expected}, got {actual}",
               file=sys.stderr)
         return 1
 
-    print(f"delivered {target} ({got[1]} bytes, sha256 {got[0]})")
+    print(f"entry.png delivered to {target} "
+          f"({actual[1]} bytes, sha256 {actual[0]})")
     return 0
 
 
